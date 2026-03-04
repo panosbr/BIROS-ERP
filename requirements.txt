@@ -1,0 +1,1404 @@
+import os
+import secrets
+import string
+import sqlite3
+from jinja2 import TemplateNotFound
+from datetime import datetime, timedelta
+import csv
+import io
+from urllib.parse import urlencode
+
+import base64
+import smtplib
+from email.message import EmailMessage
+from io import BytesIO
+
+import pyotp
+import qrcode
+
+from flask import (
+    Flask,
+    flash,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+    session,
+    url_for,
+)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# v1.0.x refactor: progressively moving modules out of this file
+from biros_erp import APP_NAME as DEFAULT_APP_NAME, APP_VERSION as DEFAULT_APP_VERSION, BUILD_ID as DEFAULT_BUILD_ID
+from biros_erp.backlog import register_backlog_blueprint
+from biros_erp.db import get_db, register_db, init_db
+from biros_erp.security import (
+    generate_temp_password,
+    is_password_expired,
+    password_days_left,
+    validate_password,
+)
+from biros_erp.audit import log_event, build_audit_filters
+
+app = Flask(__name__)
+
+# Attach DB lifecycle hooks (before_request + teardown)
+register_db(app)
+
+# Sanity-check templates (helps diagnose 500 errors caused by missing bind-mounted files)
+def _template_sanity_check() -> None:
+    try:
+        import os
+        template_root = app.jinja_loader.searchpath[0] if getattr(app, "jinja_loader", None) else None
+        if not template_root or not os.path.isdir(template_root):
+            app.logger.warning("Templates directory not found (jinja_loader.searchpath=%s).", getattr(app.jinja_loader, "searchpath", None))
+            return
+        required = [
+            "show_customer.html",
+            "users_menu.html",
+            "settings_profile.html",
+            "settings_sessions.html",
+            "settings_theme.html",
+            "settings_2fa.html",
+            "settings_notifications.html",
+            "settings_preferences.html",
+        ]
+        missing = [f for f in required if not os.path.exists(os.path.join(template_root, f))]
+        if missing:
+            app.logger.error("Missing templates in %s: %s. This is usually caused by a container volume mapping over /app.", template_root, missing)
+    except Exception as e:
+        app.logger.warning("Template sanity check failed: %s", e)
+
+_template_sanity_check()
+
+
+def _load_or_create_secret_key() -> str:
+    """Return a stable secret key.
+
+    Priority:
+    1) FLASK_SECRET_KEY env
+    2) Persistent file in DATA_DIR (defaults to /data)
+
+    This makes "Remember me" survive container restarts unless the operator
+    intentionally rotates the key.
+    """
+    env_key = os.environ.get("FLASK_SECRET_KEY")
+    if env_key:
+        return env_key
+
+    data_dir = os.environ.get("DATA_DIR", "/data")
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        key_path = os.path.join(data_dir, "flask_secret_key")
+        if os.path.exists(key_path):
+            with open(key_path, "r", encoding="utf-8") as f:
+                k = (f.read() or "").strip()
+                if k:
+                    return k
+        # create new key
+        k = secrets.token_hex(32)
+        with open(key_path, "w", encoding="utf-8") as f:
+            f.write(k)
+        try:
+            os.chmod(key_path, 0o600)
+        except Exception:
+            pass
+        return k
+    except Exception:
+        # Fallback: at least start the app.
+        return secrets.token_hex(32)
+
+
+app.secret_key = _load_or_create_secret_key()
+
+# Basic security defaults (can be overridden via env)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "0") == "1"
+
+SESSION_TIMEOUT_MINUTES = int(os.environ.get("SESSION_TIMEOUT_MINUTES", "60"))
+SUPER_SESSION_TIMEOUT_MINUTES = int(os.environ.get("SUPER_SESSION_TIMEOUT_MINUTES", "20"))
+app.permanent_session_lifetime = timedelta(minutes=SESSION_TIMEOUT_MINUTES)
+
+USER_TYPES = ["super user", "admin", "sales", "delivery"]
+ 
+
+
+ 
+
+
+def _client_ip() -> str:
+    # If behind a reverse proxy, you can forward X-Forwarded-For.
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or ""
+
+
+def _login_debug(stage: str, extra: str = ""):
+    if os.environ.get("LOGIN_DEBUG", "0") != "1":
+        return
+    try:
+        data_dir = os.environ.get("DATA_DIR", "/data")
+        os.makedirs(data_dir, exist_ok=True)
+        path = os.path.join(data_dir, "login_debug.log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.utcnow().isoformat(timespec='seconds')} | {stage} | ip={_client_ip()} | path={request.path} | host={request.host} | keys={sorted(list(session.keys()))} | {extra}\n")
+    except Exception:
+        pass
+
+
+CRITICAL_ACTIONS = {"reset_db", "user_create", "user_update", "user_delete", "login_failed", "2fa_enabled", "2fa_disabled"}
+
+def send_email(to_addr: str, subject: str, body: str) -> bool:
+    host = (os.environ.get("SMTP_HOST") or "").strip()
+    if not host:
+        return False
+    port = int(os.environ.get("SMTP_PORT", "587") or "587")
+    user = (os.environ.get("SMTP_USER") or "").strip()
+    pw = (os.environ.get("SMTP_PASS") or "").strip()
+    use_tls = (os.environ.get("SMTP_TLS", "1") or "1").strip() != "0"
+    from_addr = (os.environ.get("SMTP_FROM") or "").strip() or user or "no-reply@example.local"
+
+    msg = EmailMessage()
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    try:
+        with smtplib.SMTP(host, port, timeout=10) as s:
+            if use_tls:
+                s.starttls()
+            if user and pw:
+                s.login(user, pw)
+            s.send_message(msg)
+        return True
+    except Exception as e:
+        try:
+            print("SMTP send failed:", e)
+        except Exception:
+            pass
+        return False
+
+# NOTE: audit logging moved to biros_erp.audit.log_event
+
+
+# ----------------------------
+# Auth + Roles
+# ----------------------------
+
+# Public endpoints (no auth required). Note: browsers often request /favicon.ico
+# automatically; if we protect it, it can break multi-step login flows.
+PUBLIC_PATHS = {"/login", "/login/password", "/login/otp", "/favicon.ico"}  # logout is POST
+
+def _safe_next(next_url: str) -> str:
+    """Allow only safe relative paths and avoid redirecting back into login flow."""
+    try:
+        if not next_url:
+            return url_for("home")
+        # Only allow local paths
+        if not str(next_url).startswith("/"):
+            return url_for("home")
+        # Avoid redirect loops into login pages
+        if next_url.startswith("/login"):
+            return url_for("home")
+        return next_url
+    except Exception:
+        return url_for("home")
+
+
+def current_user():
+    """Returns dict with current user or None."""
+    if "user_id" not in session:
+        return None
+    return {
+        "id": session.get("user_id"),
+        "user_type": session.get("user_type"),
+        "username": session.get("username"),
+        "full_name": session.get("full_name"),
+    }
+
+
+def is_super() -> bool:
+    return (session.get("user_type") or "") == "super user"
+
+
+# v1.0.0: System Backlog (full: status, version, priority)
+app.register_blueprint(
+    register_backlog_blueprint(get_db=get_db, is_super=is_super)
+)
+
+
+def is_admin() -> bool:
+    return (session.get("user_type") or "") == "admin"
+
+
+def is_sales_or_delivery() -> bool:
+    return (session.get("user_type") or "") in {"sales", "delivery"}
+
+
+def can_access(path: str) -> bool:
+    """Centralized access policy."""
+    # Super user: full access.
+    if is_super():
+        return True
+
+    # Security area: only super users.
+    if path.startswith("/security"):
+        return False
+
+    # Users management under Settings: only super users.
+    # (Safety net in case a route is accidentally placed under /settings/users)
+    if path.startswith("/settings/users"):
+        return False
+
+    # Personal settings: available to all authenticated users.
+    if path.startswith("/settings"):
+        return True
+
+    # Admin: everything except Security (handled above).
+    if is_admin():
+        return True
+
+    # Sales / Delivery: Customers + home + personal settings.
+    if is_sales_or_delivery():
+        if path == "/" or path.startswith("/customers") or path.startswith("/settings"):
+            return True
+        return False
+
+    # Unknown role => deny.
+    return False
+
+
+@app.before_request
+def _auth_guard():
+    # Allow static files
+    if request.path.startswith("/static/"):
+        return None
+
+    # Allow login page
+    if request.path in PUBLIC_PATHS:
+        return None
+
+    # Allow logout endpoint
+    if request.path == "/logout":
+        return None
+
+    # Require session for everything else
+    if "user_id" not in session:
+        _login_debug("guard_no_user", f"redirect=/login next={request.path}")
+        return redirect(url_for("login", next=request.path))
+
+    # Session must match an existing user (important when DB is reset but browser
+    # still has an old cookie).
+    try:
+        db = get_db()
+        exists = db.execute("SELECT 1 FROM users WHERE id = ?", (session.get("user_id"),)).fetchone()
+        if not exists:
+            # Do NOT clear the whole session here; keep cookie/session continuity
+            return redirect(url_for("login", next=request.path))
+    except Exception:
+        # If DB is unavailable for any reason, fail closed.
+        session.clear()
+        return redirect(url_for("login", next=request.path))
+
+
+    # Force password change (password expired policy)
+    if session.get("force_password_change"):
+        allowed = {"/settings/profile", "/logout"}
+        if request.path not in allowed and not request.path.startswith("/static/"):
+            return redirect(url_for("settings_profile", next=request.path))
+
+    # Session timeout (idle)
+    last_seen = session.get("last_seen")
+    try:
+        if last_seen:
+            last_dt = datetime.fromisoformat(last_seen)
+            timeout_minutes = SUPER_SESSION_TIMEOUT_MINUTES if is_super() else SESSION_TIMEOUT_MINUTES
+            if datetime.utcnow() - last_dt > timedelta(minutes=timeout_minutes):
+                username = session.get("username") or ""
+                # Do NOT clear the whole session here; keep cookie/session continuity
+                flash("Έληξε η συνεδρία (λόγω αδράνειας). Κάνε ξανά login.", "error")
+                # Log after clearing session with attempted username
+                try:
+                    db = get_db()
+                    db.execute(
+                        """
+                        INSERT INTO audit_log (ts, actor_username, action, target, success, ip, details)
+                        VALUES (?,?,?,?,?,?,?)
+                        """,
+                        (
+                            datetime.utcnow().isoformat(timespec="seconds"),
+                            username,
+                            "session_expired",
+                            request.path,
+                            1,
+                            _client_ip(),
+                            "Auto-logout λόγω timeout",
+                        ),
+                    )
+                    db.commit()
+                except Exception:
+                    pass
+                return redirect(url_for("login"))
+    except Exception:
+        # If parsing fails, reset timer.
+        pass
+
+    # Refresh idle timer
+    session["last_seen"] = datetime.utcnow().isoformat(timespec="seconds")
+
+
+    # Υποχρεωτικό 2FA: αφού γίνει το πρώτο login, ο χρήστης πρέπει να το ενεργοποιήσει πριν συνεχίσει
+    try:
+        if "totp_enabled" not in session:
+            db = get_db()
+            row = db.execute("SELECT totp_enabled, totp_secret, password_changed_at FROM users WHERE id=?", (session.get("user_id"),)).fetchone()
+            if row:
+                session["totp_enabled"] = int(row["totp_enabled"] or 0) if (row["totp_secret"] or "") else 0
+
+        needs_2fa = int(session.get("totp_enabled") or 0) != 1
+        if needs_2fa:
+            if request.path not in ["/settings/2fa", "/logout"]:
+                return redirect(url_for("settings_2fa", next=request.path))
+    except Exception:
+        pass
+
+    # Enforce role-based access
+    if not can_access(request.path):
+        flash("Δεν έχεις δικαίωμα πρόσβασης σε αυτή τη σελίδα.", "error")
+        log_event("access_denied", target=request.path, details="Denied by role policy", success=False)
+        if is_sales_or_delivery():
+            return redirect(url_for("customers_menu"))
+        return redirect(url_for("home"))
+
+    return None
+
+
+@app.context_processor
+def inject_user():
+    days_left = None
+    try:
+        if session.get("user_id"):
+            db = get_db()
+            row = db.execute("SELECT password_changed_at FROM users WHERE id=?", (session.get("user_id"),)).fetchone()
+            if row:
+                days_left = password_days_left(row["password_changed_at"])
+    except Exception:
+        days_left = None
+
+    return {
+        "current_user": current_user(),
+        "is_super": is_super(),
+        "is_admin": is_admin(),
+        "is_sales_or_delivery": is_sales_or_delivery(),
+        "user_theme": (session.get("theme") or "system"),
+        "app_name": os.getenv("APP_NAME") or DEFAULT_APP_NAME,
+        "app_version": (os.getenv("APP_VERSION") or DEFAULT_APP_VERSION).lstrip("vV"),
+        "build_id": os.getenv("BUILD_ID") or DEFAULT_BUILD_ID,
+        "server_time_utc": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        "password_days_left": days_left,
+        "password_warn_days": int(os.environ.get("PASSWORD_WARN_DAYS", "10")),
+    }
+
+
+# ----------------------------
+# Login / Logout
+# ----------------------------
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    _login_debug("step1_enter")
+    """
+    Step 1/3: username
+    """
+    # Starting a new login flow clears any pending 2FA state
+    for k in ["pending_2fa_user_id", "pending_2fa_remember", "pending_2fa_next", "pending_2fa_username", "pending_force_password_change", "pending_force_password_reason"]:
+        session.pop(k, None)
+
+    username = ""
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        next_url = _safe_next(request.form.get("next") or url_for("home"))
+
+        if not username:
+            flash("Συμπλήρωσε username.", "error")
+            return render_template("login_username.html", page_title="Login", next=next_url, username=username)
+
+        # Store username temporarily for step 2
+        session["pending_login_username"] = username
+        session["pending_login_next"] = next_url
+        return redirect(url_for("login_password"))
+
+    next_url = _safe_next(request.args.get("next") or url_for("home"))
+    username = session.get("pending_login_username", "")
+    return render_template("login_username.html", page_title="Login", next=next_url, username=username)
+
+
+@app.route("/login/password", methods=["GET", "POST"])
+def login_password():
+    _login_debug("step2_enter")
+    """
+    Step 2/3: password
+    """
+    username = (session.get("pending_login_username") or "").strip()
+    next_url = _safe_next(session.get("pending_login_next") or (request.args.get("next") or url_for("home")))
+    if not username:
+        return redirect(url_for("login", next=next_url))
+
+    if request.method == "POST":
+        password = request.form.get("password") or ""
+        remember = (request.form.get("remember") == "on")
+
+        if not password:
+            flash("Συμπλήρωσε κωδικό.", "error")
+            return render_template("login_password.html", page_title="Login", next=next_url, username=username)
+
+        db = get_db()
+        user = db.execute(
+            "SELECT id, user_type, username, password_hash, full_name, theme, email, phone, totp_enabled, totp_secret, remember_default, password_changed_at, must_change_password "
+            "FROM users WHERE username=?",
+            (username,),
+        ).fetchone()
+
+        if user is None or not check_password_hash(user["password_hash"], password):
+            # Audit: login failed (do not reveal which part was wrong)
+            try:
+                db.execute(
+                    """
+                    INSERT INTO audit_log (ts, actor_username, action, target, success, ip, details)
+                    VALUES (?,?,?,?,?,?,?)
+                    """,
+                    (
+                        datetime.utcnow().isoformat(timespec="seconds"),
+                        username,
+                        "login_failed",
+                        "login",
+                        0,
+                        _client_ip(),
+                        "Invalid credentials",
+                    ),
+                )
+                db.commit()
+            except Exception:
+                pass
+            flash("Λάθος username ή κωδικός.", "error")
+            return render_template("login_password.html", page_title="Login", next=next_url, username=username)
+
+        # Remember-me: if checkbox not selected, fall back to user's default preference
+        if not remember:
+            try:
+                remember = bool(user["remember_default"])
+            except Exception:
+                pass
+
+        # Clear pending step-1 data now that we validated password
+        session.pop("pending_login_username", None)
+        session.pop("pending_login_next", None)
+
+
+        expired = False
+        try:
+            expired = is_password_expired(user["password_changed_at"] if "password_changed_at" in user.keys() else None)
+        except Exception:
+            expired = False
+
+        must_change = False
+        try:
+            must_change = bool(int(user["must_change_password"] or 0))
+        except Exception:
+            must_change = False
+
+        session["pending_force_password_change"] = bool(expired or must_change)
+        session["pending_force_password_reason"] = "expired" if expired else ("reset" if must_change else "")
+
+        # If user has 2FA enabled -> go to step 3
+        try:
+            if int(user["totp_enabled"] or 0) == 1 and (user["totp_secret"] or ""):
+                session["pending_2fa_user_id"] = user["id"]
+                session["pending_2fa_username"] = user["username"]
+                session["pending_2fa_remember"] = bool(remember)
+                session["pending_2fa_next"] = next_url
+                return redirect(url_for("login_otp"))
+        except Exception:
+            pass
+
+        # No 2FA enabled -> finalize login here
+        session.clear()
+        session["user_id"] = user["id"]
+        session["user_type"] = user["user_type"]
+        session["username"] = user["username"]
+        session["full_name"] = user["full_name"]
+        session["theme"] = user["theme"] if "theme" in user.keys() else "system"
+        session["email"] = user["email"] if "email" in user.keys() else ""
+        session["phone"] = user["phone"] if "phone" in user.keys() else ""
+        session["last_seen"] = datetime.utcnow().isoformat(timespec="seconds")
+
+        # Session lifetime
+        session.permanent = True
+        if remember:
+            days = int(os.environ.get("REMEMBER_DAYS", "30"))
+            app.permanent_session_lifetime = timedelta(days=days)
+        else:
+            minutes = SUPER_SESSION_TIMEOUT_MINUTES if user["user_type"] == "super user" else SESSION_TIMEOUT_MINUTES
+            app.permanent_session_lifetime = timedelta(minutes=minutes)
+
+        # Enforce password change first (expired policy or admin reset)
+        need_pw_change = bool(expired or must_change)
+        if need_pw_change:
+            session["force_password_change"] = True
+            if must_change and not expired:
+                flash("Ο κωδικός σου έγινε reset. Πρέπει να ορίσεις νέο κωδικό τώρα.", "error")
+            else:
+                flash("Ο κωδικός σου έχει λήξει (2 μήνες). Πρέπει να ορίσεις νέο κωδικό.", "error")
+            _login_debug("step2_force_pw_change", f"redirect=/settings/profile next={next_url}")
+            return redirect(url_for("settings_profile", next=next_url))
+
+        # Mandatory 2FA setup: if the user does not have 2FA configured, redirect to setup
+        try:
+            if int(user["totp_enabled"] or 0) != 1 or not (user["totp_secret"] or ""):
+                session["force_2fa"] = True
+                session["totp_enabled"] = 0
+                _login_debug("step2_force2fa", f"redirect=/settings/2fa next={next_url}")
+                return redirect(url_for("settings_2fa", next=next_url))
+            else:
+                session["force_2fa"] = False
+                session["totp_enabled"] = 1
+        except Exception:
+            pass
+
+        _login_debug("step2_success", f"redirect={next_url or url_for('home')}")
+        log_event("login", target="login", details="Login success", success=True)
+        return redirect(next_url or url_for("home"))
+
+    return render_template("login_password.html", page_title="Login", next=next_url, username=username)
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    log_event("logout", target="logout", details="User logout", success=True)
+    session.clear()
+    return redirect(url_for("login"))
+
+
+# ----------------------------
+# Audit Log (View)
+# ----------------------------
+@app.route("/security/audit")
+@app.route("/settings/audit")
+def audit_log_view():
+    db = get_db()
+
+    # Filter options
+    users = [r["actor_username"] for r in db.execute(
+        "SELECT DISTINCT actor_username FROM audit_log WHERE actor_username IS NOT NULL AND actor_username <> '' ORDER BY actor_username ASC"
+    ).fetchall()]
+    actions = [r["action"] for r in db.execute(
+        "SELECT DISTINCT action FROM audit_log ORDER BY action ASC"
+    ).fetchall()]
+
+    # Paging
+    try:
+        per_page = int(request.args.get("per_page", "50"))
+    except Exception:
+        per_page = 50
+    per_page = max(10, min(200, per_page))
+
+    try:
+        page = int(request.args.get("page", "1"))
+    except Exception:
+        page = 1
+    page = max(1, page)
+    offset = (page - 1) * per_page
+
+    where_sql, params = build_audit_filters(request.args)
+
+    total = db.execute(f"SELECT COUNT(*) AS c FROM audit_log{where_sql}", params).fetchone()["c"]
+    pages = max(1, (total + per_page - 1) // per_page)
+    if page > pages:
+        page = pages
+        offset = (page - 1) * per_page
+
+    rows = db.execute(
+        f"""
+        SELECT id, ts, actor_username, actor_user_type, action, target, success, ip, details
+        FROM audit_log
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?
+        """,
+        params + [per_page, offset],
+    ).fetchall()
+
+    # Build paging URLs preserving current filters
+    base_args = request.args.to_dict(flat=True)
+    base_args.pop("page", None)
+    base_qs = urlencode(base_args)
+    export_url = "/security/audit/export.csv" + ("?" + urlencode(request.args.to_dict(flat=True)) if request.args else "")
+    prev_url = None
+    next_url = None
+    if page > 1:
+        prev_args = dict(base_args)
+        prev_args["page"] = str(page - 1)
+        prev_url = "/security/audit?" + urlencode(prev_args)
+    if page < pages:
+        next_args = dict(base_args)
+        next_args["page"] = str(page + 1)
+        next_url = "/security/audit?" + urlencode(next_args)
+
+    log_event("audit_view", target="/security/audit", details="Viewed audit log", success=True)
+    return render_template(
+        "audit_log.html",
+        active="audit",
+        rows=rows,
+        users=users,
+        actions=actions,
+        total=total,
+        page=page,
+        pages=pages,
+        per_page=per_page,
+        start_index=offset,
+        export_url=export_url,
+        prev_url=prev_url,
+        next_url=next_url,
+        filters={
+            "username": (request.args.get("username") or "").strip(),
+            "action": (request.args.get("action") or "").strip(),
+            "success": (request.args.get("success") or "").strip(),
+            "date_from": (request.args.get("date_from") or "").strip(),
+            "date_to": (request.args.get("date_to") or "").strip(),
+            "q": (request.args.get("q") or "").strip(),
+        },
+    )
+
+
+@app.route("/security/audit/export.csv")
+@app.route("/settings/audit/export.csv")
+def audit_log_export_csv():
+    """Export filtered audit log entries to CSV (max 5000 rows)."""
+    db = get_db()
+    where_sql, params = build_audit_filters(request.args)
+    rows = db.execute(
+        f"""
+        SELECT ts, actor_username, actor_user_type, action, target, success, ip, details
+        FROM audit_log
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT 5000
+        """,
+        params,
+    ).fetchall()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["ts_utc", "actor_username", "actor_user_type", "action", "target", "success", "ip", "details"])
+    for r in rows:
+        writer.writerow([
+            r["ts"],
+            r["actor_username"] or "",
+            r["actor_user_type"] or "",
+            r["action"],
+            r["target"] or "",
+            int(r["success"]),
+            r["ip"] or "",
+            r["details"] or "",
+        ])
+
+    csv_data = output.getvalue()
+    resp = make_response(csv_data)
+    resp.headers["Content-Type"] = "text/csv; charset=utf-8"
+    resp.headers["Content-Disposition"] = 'attachment; filename="audit_log.csv"'
+    log_event("audit_export", target="/security/audit/export.csv", details=f"Exported {len(rows)} rows", success=True)
+    return resp
+
+
+# ----------------------------
+# Menus
+# ----------------------------
+
+@app.route("/favicon.ico")
+def favicon_ico():
+    """Serve favicon without triggering auth guard.
+
+    Browsers often request /favicon.ico automatically (including during the
+    3-step login flow). If this endpoint is protected, it can cause redirects
+    that interfere with the pending-login session keys.
+    """
+    return send_from_directory(app.static_folder, "favicon.ico", mimetype="image/vnd.microsoft.icon")
+
+@app.route("/")
+def home():
+    return render_template("home.html", active="home")
+
+
+
+@app.route("/about")
+def about():
+    # Auth guard ήδη προστατεύει τη σελίδα (θέλει login)
+    return render_template("about.html", active="", server_time=datetime.utcnow().isoformat(timespec="seconds"))
+
+
+@app.route("/customers")
+def customers_menu():
+    return render_template("customers.html", active="customers")
+
+
+@app.route("/customers/add")
+def add_customer():
+    return render_template("add_customer.html", active="add_customer")
+
+
+@app.route("/customers/show")
+def show_customer():
+    return render_template("show_customer.html", active="show_customer")
+
+
+@app.route("/customers/show/search")
+def search_customer():
+    return render_template("search_customer.html", active="search_customer")
+
+
+@app.route("/customers/show/print")
+def print_customers():
+    return render_template("print_customers.html", active="print_customers")
+
+
+# ----------------------------
+# Settings -> Users (CRUD)
+# ----------------------------
+
+@app.route("/security")
+def security_menu():
+    # Only super users should reach here (menu visibility + can_access)
+    return render_template("security.html", active="security")
+
+
+@app.route("/settings")
+def settings_menu():
+    return render_template("settings.html", active="settings")
+
+
+@app.route("/settings/theme", methods=["GET", "POST"])
+def settings_theme():
+    db = get_db()
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        theme = (request.form.get("theme") or "system").strip().lower()
+        if theme not in {"light", "dark", "system"}:
+            flash("Μη έγκυρη επιλογή θέματος.", "error")
+            return redirect(url_for("settings_theme"))
+
+        try:
+            db.execute("UPDATE users SET theme=? WHERE id=?", (theme, user_id))
+            db.commit()
+            session["theme"] = theme
+            flash("Το θέμα αποθηκεύτηκε.", "success")
+            log_event("theme_changed", target=session.get("username") or "", details=f"theme={theme}", success=True)
+        except Exception:
+            flash("Δεν μπόρεσα να αποθηκεύσω το θέμα.", "error")
+
+        return redirect(url_for("settings_menu"))
+
+    current = session.get("theme") or "system"
+    return render_template("settings_theme.html", active="settings", current_theme=current)
+
+
+@app.route("/settings/profile", methods=["GET", "POST"])
+def settings_profile():
+    db = get_db()
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
+
+    user = db.execute(
+        "SELECT id, user_type, username, full_name, email, phone, theme, password_hash FROM users WHERE id=?",
+        (user_id,),
+    ).fetchone()
+    if not user:
+        session.clear()
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        new_username = (request.form.get("username") or "").strip()
+        full_name = (request.form.get("full_name") or "").strip()
+        email = (request.form.get("email") or "").strip()
+        phone = (request.form.get("phone") or "").strip()
+
+        current_pw = request.form.get("current_password") or ""
+        pw1 = request.form.get("password1") or ""
+        pw2 = request.form.get("password2") or ""
+
+        # Basic validation
+        if not new_username:
+            flash("Το username είναι υποχρεωτικό.", "error")
+            return render_template("settings_profile.html", active="settings", user=user)
+        if len(new_username) < 3:
+            flash("Το username πρέπει να έχει τουλάχιστον 3 χαρακτήρες.", "error")
+            return render_template("settings_profile.html", active="settings", user=user)
+        if not full_name:
+            flash("Το ονοματεπώνυμο είναι υποχρεωτικό.", "error")
+            return render_template("settings_profile.html", active="settings", user=user)
+
+        # If changing username or password, require current password
+        wants_username_change = new_username != (user["username"] or "")
+        wants_password_change = bool(pw1 or pw2)
+
+        if wants_username_change or wants_password_change:
+            if not current_pw:
+                flash("Για αλλαγή username ή κωδικού, χρειάζεται ο τωρινός κωδικός.", "error")
+                return render_template("settings_profile.html", active="settings", user=user)
+
+            row = db.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row or not check_password_hash(row["password_hash"], current_pw):
+                flash("Ο τωρινός κωδικός είναι λάθος.", "error")
+                log_event("profile_change_failed", target=user["username"], details="current_password_invalid", success=False)
+                return render_template("settings_profile.html", active="settings", user=user)
+
+        if wants_password_change:
+            if pw1 != pw2:
+                flash("Οι νέοι κωδικοί δεν ταιριάζουν.", "error")
+                return render_template("settings_profile.html", active="settings", user=user)
+            ok, msg = validate_password(pw1)
+            if not ok:
+                flash(msg, "error")
+                return render_template("settings_profile.html", active="settings", user=user)
+
+            # Prevent re-using the same password
+            try:
+                if check_password_hash(user["password_hash"], pw1):
+                    flash("Ο νέος κωδικός δεν μπορεί να είναι ίδιος με τον παλιό.", "error")
+                    return render_template("settings_profile.html", active="settings", user=user)
+            except Exception:
+                pass
+
+
+        # Persist updates
+        try:
+            # Username uniqueness check if changed
+            if wants_username_change:
+                exists = db.execute("SELECT 1 FROM users WHERE username=? AND id<>?", (new_username, user_id)).fetchone()
+                if exists:
+                    flash("Υπάρχει ήδη χρήστης με αυτό το username.", "error")
+                    return render_template("settings_profile.html", active="settings", user=user)
+
+            if wants_password_change:
+                db.execute(
+                    "UPDATE users SET username=?, full_name=?, email=?, phone=?, password_hash=?, password_changed_at=?, must_change_password=0, temp_password_issued_at=NULL WHERE id=?",
+                    (new_username, full_name, email or None, phone or None, generate_password_hash(pw1), datetime.utcnow().isoformat(timespec="seconds"), user_id),
+                )
+                log_event("password_changed", target=new_username, details="user_changed_password", success=True)
+            else:
+                db.execute(
+                    "UPDATE users SET username=?, full_name=?, email=?, phone=? WHERE id=?",
+                    (new_username, full_name, email or None, phone or None, user_id),
+                )
+
+            db.commit()
+
+            if wants_password_change:
+                session.pop("force_password_change", None)
+
+            # Update session
+            session["username"] = new_username
+            session["full_name"] = full_name
+            session["email"] = email
+            session["phone"] = phone
+
+            flash("Το προφίλ ενημερώθηκε.", "success")
+            log_event("profile_updated", target=new_username, details="profile_updated", success=True)
+
+            return redirect(url_for("settings_profile"))
+        except Exception:
+            flash("Δεν μπόρεσα να αποθηκεύσω τις αλλαγές.", "error")
+
+    return render_template("settings_profile.html", active="settings", user=user)
+
+
+
+@app.route("/security/users")
+def users_menu():
+    return render_template("users_menu.html", active="users")
+
+
+@app.route("/security/users/add", methods=["GET", "POST"])
+def users_add():
+    if request.method == "POST":
+        user_type = (request.form.get("user_type") or "").strip()
+        username = (request.form.get("username") or "").strip()
+        password1 = request.form.get("password1") or ""
+        password2 = request.form.get("password2") or ""
+        full_name = (request.form.get("full_name") or "").strip()
+
+        if user_type not in USER_TYPES:
+            flash("Μη έγκυρος τύπος χρήστη.", "error")
+        elif not username:
+            flash("Το username είναι υποχρεωτικό.", "error")
+        elif not full_name:
+            flash("Το ονοματεπώνυμο είναι υποχρεωτικό.", "error")
+        elif not password1:
+            flash("Ο κωδικός είναι υποχρεωτικός.", "error")
+        elif password1 != password2:
+            flash("Οι κωδικοί δεν ταιριάζουν.", "error")
+        else:
+            ok, msg = validate_password(password1)
+            if not ok:
+                flash(msg, "error")
+                return render_template("users_add.html", active="users_add", user_types=USER_TYPES)
+
+            db = get_db()
+            try:
+                db.execute(
+                    "INSERT INTO users (user_type, username, password_hash, full_name, created_at, password_changed_at) VALUES (?,?,?,?,?,?)",
+                    (
+                        user_type,
+                        username,
+                        generate_password_hash(password1),
+                        full_name,
+                        datetime.utcnow().isoformat(timespec="seconds"),
+                        datetime.utcnow().isoformat(timespec="seconds"),
+                    ),
+                )
+                db.commit()
+                flash("Ο χρήστης δημιουργήθηκε.", "success")
+                log_event("user_created", target=username, details=f"type={user_type}", success=True)
+                return redirect(url_for("users_menu"))
+            except sqlite3.IntegrityError:
+                flash("Υπάρχει ήδη χρήστης με αυτό το username.", "error")
+
+    return render_template("users_add.html", active="users_add", user_types=USER_TYPES)
+
+
+@app.route("/security/users/delete")
+def users_delete_list():
+    db = get_db()
+    users = db.execute("SELECT id, user_type, username, full_name FROM users ORDER BY id ASC").fetchall()
+    return render_template("users_delete_list.html", active="users_delete", users=users)
+
+
+@app.route("/security/users/delete/<int:user_id>", methods=["GET", "POST"])
+@app.route("/settings/users/delete/<int:user_id>", methods=["GET", "POST"])
+def users_delete_confirm(user_id: int):
+    db = get_db()
+    user = db.execute(
+        "SELECT id, user_type, username, full_name FROM users WHERE id=?",
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        flash("Ο χρήστης δεν βρέθηκε.", "error")
+        return redirect(url_for("users_delete_list"))
+
+    if request.method == "POST":
+        if session.get("user_id") == user_id:
+            flash("Δεν μπορείς να διαγράψεις τον χρήστη που είναι συνδεδεμένος.", "error")
+            return redirect(url_for("users_delete_list"))
+
+        db.execute("DELETE FROM users WHERE id=?", (user_id,))
+        db.commit()
+        flash("Ο χρήστης διαγράφηκε.", "success")
+        log_event("user_deleted", target=user["username"], details=f"id={user_id}", success=True)
+        return redirect(url_for("users_delete_list"))
+
+    return render_template("users_delete_confirm.html", active="users_delete", user=user)
+
+
+@app.route("/security/users/edit")
+def users_edit_list():
+    db = get_db()
+    users = db.execute("SELECT id, user_type, username, full_name FROM users ORDER BY id ASC").fetchall()
+    return render_template("users_edit_list.html", active="users_edit", users=users)
+
+
+@app.route("/security/users/edit/<int:user_id>", methods=["GET", "POST"])
+def users_edit_form(user_id: int):
+    db = get_db()
+    user = db.execute(
+        "SELECT id, user_type, username, full_name, password_hash FROM users WHERE id=?",
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        flash("Ο χρήστης δεν βρέθηκε.", "error")
+        return redirect(url_for("users_edit_list"))
+
+    if request.method == "POST":
+        user_type = (request.form.get("user_type") or "").strip()
+        username = (request.form.get("username") or "").strip()
+        full_name = (request.form.get("full_name") or "").strip()
+        password1 = request.form.get("password1") or ""
+        password2 = request.form.get("password2") or ""
+
+        # Basic validation
+        if user_type not in USER_TYPES:
+            flash("Μη έγκυρος τύπος χρήστη.", "error")
+        elif not username:
+            flash("Το username είναι υποχρεωτικό.", "error")
+        elif not full_name:
+            flash("Το ονοματεπώνυμο είναι υποχρεωτικό.", "error")
+        elif (password1 or password2) and password1 != password2:
+            flash("Οι κωδικοί δεν ταιριάζουν.", "error")
+        else:
+            # Password validations (if changing)
+            if password1:
+                ok, msg = validate_password(password1)
+                if not ok:
+                    flash(msg, "error")
+                    return render_template(
+                        "users_edit_form.html",
+                        active="users_edit",
+                        user=user,
+                        user_types=USER_TYPES,
+                    )
+                # Prevent re-using the same password
+                try:
+                    if check_password_hash(user["password_hash"], password1):
+                        flash("Ο νέος κωδικός δεν μπορεί να είναι ίδιος με τον παλιό.", "error")
+                        return render_template(
+                            "users_edit_form.html",
+                            active="users_edit",
+                            user=user,
+                            user_types=USER_TYPES,
+                        )
+                except Exception:
+                    pass
+
+            try:
+                db.execute(
+                    "UPDATE users SET user_type=?, username=?, full_name=? WHERE id=?",
+                    (user_type, username, full_name, user_id),
+                )
+                if password1:
+                    db.execute(
+                        "UPDATE users SET password_hash=?, password_changed_at=? WHERE id=?",
+                        (
+                            generate_password_hash(password1),
+                            datetime.utcnow().isoformat(timespec="seconds"),
+                            user_id,
+                        ),
+                    )
+
+                db.commit()
+                flash("Οι αλλαγές αποθηκεύτηκαν.", "success")
+                log_event(
+                    "user_updated",
+                    target=username,
+                    details=f"id={user_id}, type={user_type}{', pw_changed' if bool(password1) else ''}",
+                    success=True,
+                )
+                return redirect(url_for("users_edit_list"))
+            except sqlite3.IntegrityError:
+                flash("Υπάρχει ήδη χρήστης με αυτό το username.", "error")
+
+    return render_template(
+        "users_edit_form.html",
+        active="users_edit",
+        user=user,
+        user_types=USER_TYPES,
+    )
+
+@app.route("/security/users/reset/<int:user_id>", methods=["GET", "POST"])
+def users_reset_password(user_id: int):
+    """Super user action: reset another user's password + reset 2FA.
+    Generates a temporary password (shown once) and forces user to change it on next login.
+    Also ensures required DB columns exist (safe migration) before updating.
+    """
+    # Super-only
+    if not session.get("is_super"):
+        flash("Δεν έχεις δικαίωμα πρόσβασης.", "error")
+        return redirect(url_for("home"))
+
+    db = get_db()
+
+    # Ensure required columns exist (safe, idempotent)
+    try:
+        cols = {row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+        alters = []
+        if "password_changed_at" not in cols:
+            alters.append(("ALTER TABLE users ADD COLUMN password_changed_at TEXT",))
+        if "must_change_password" not in cols:
+            alters.append(("ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0",))
+        if "temp_password_issued_at" not in cols:
+            alters.append(("ALTER TABLE users ADD COLUMN temp_password_issued_at TEXT",))
+        if "totp_secret" not in cols:
+            alters.append(("ALTER TABLE users ADD COLUMN totp_secret TEXT",))
+        if "totp_enabled" not in cols:
+            alters.append(("ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0",))
+        for (sql,) in alters:
+            db.execute(sql)
+        if alters:
+            db.commit()
+    except Exception as e:
+        # If migration failed, show error but don't crash the app
+        msg = f"Σφάλμα προετοιμασίας βάσης (users): {e}"
+        flash(msg, "error")
+        log_event("user_password_reset_prepare_failed", target=str(user_id), details=str(e), success=False)
+        return redirect(url_for("users_edit_list"))
+
+    user = db.execute(
+        "SELECT id, user_type, username, full_name FROM users WHERE id=?",
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        flash("Ο χρήστης δεν βρέθηκε.", "error")
+        return redirect(url_for("users_edit_list"))
+
+    if request.method == "POST":
+        if session.get("user_id") == user_id:
+            flash("Για λόγους ασφαλείας, κάνε reset από το προφίλ σου (Settings → Profile).", "error")
+            return redirect(url_for("users_edit_form", user_id=user_id))
+
+        temp_pw = generate_temp_password()
+        now = datetime.utcnow().isoformat(timespec="seconds")
+        try:
+            db.execute(
+                """
+                UPDATE users
+                SET password_hash=?,
+                    password_changed_at=?,
+                    must_change_password=1,
+                    temp_password_issued_at=?,
+                    totp_secret=NULL,
+                    totp_enabled=0
+                WHERE id=?
+                """,
+                (
+                    generate_password_hash(temp_pw),
+                    now,
+                    now,
+                    user_id,
+                ),
+            )
+            db.commit()
+            flash("Έγινε reset. Δώσε στον χρήστη τον προσωρινό κωδικό (φαίνεται παρακάτω).", "success")
+            log_event(
+                "user_password_reset",
+                target=user["username"],
+                details=f"id={user_id} (temp pw issued, 2fa reset)",
+                success=True,
+            )
+            return render_template(
+                "users_reset_result.html",
+                active="users_edit",
+                user=user,
+                temp_password=temp_pw,
+            )
+        except Exception as e:
+            msg = f"Σφάλμα reset: {e}"
+            flash(msg, "error")
+            log_event("user_password_reset_failed", target=user["username"], details=str(e), success=False)
+            return redirect(url_for("users_edit_form", user_id=user_id))
+
+    return render_template("users_reset_confirm.html", active="users_edit", user=user)
+
+@app.route("/login/otp", methods=["GET", "POST"])
+def login_otp():
+    _login_debug("step3_enter")
+    # second step for super users with 2FA
+    pending_id = session.get("pending_2fa_user_id")
+    if not pending_id:
+        _login_debug("step3_no_pending")
+        return redirect(url_for("login"))
+
+    db = get_db()
+    user = db.execute(
+        "SELECT id, user_type, username, full_name, theme, email, phone, totp_enabled, totp_secret, password_changed_at, must_change_password FROM users WHERE id=?",
+        (pending_id,),
+    ).fetchone()
+
+    if (not user) or int(user["totp_enabled"] or 0) != 1 or not (user["totp_secret"] or ""):
+        session.pop("pending_2fa_user_id", None)
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        otp = (request.form.get("otp") or "").strip().replace(" ", "")
+        totp = pyotp.TOTP(user["totp_secret"])
+        if totp.verify(otp, valid_window=1):
+            remember = bool(session.pop("pending_2fa_remember", False))
+            next_url = _safe_next(session.pop("pending_2fa_next", url_for("home")))
+            need_pw_change = bool(session.pop("pending_force_password_change", False))
+            pw_reason = (session.pop("pending_force_password_reason", "") or "")
+            session.pop("pending_2fa_user_id", None)
+            session.pop("pending_2fa_username", None)
+
+            # Do NOT clear the whole session here; keep cookie/session continuity
+            for k in ["user_id","user_type","username","full_name","theme","email","phone","totp_enabled","force_2fa","last_seen"]:
+                session.pop(k, None)
+
+            session["user_id"] = user["id"]
+            session["user_type"] = user["user_type"]
+            session["username"] = user["username"]
+            session["full_name"] = user["full_name"]
+            session["theme"] = user["theme"] if "theme" in user.keys() else "system"
+            session["email"] = user["email"] if "email" in user.keys() else ""
+            session["phone"] = user["phone"] if "phone" in user.keys() else ""
+            session["last_seen"] = datetime.utcnow().isoformat(timespec="seconds")
+            # Mark 2FA as satisfied (prevents redirect to setup)
+            session["totp_enabled"] = 1
+            session["force_2fa"] = False
+
+            if remember:
+                days = int(os.environ.get("REMEMBER_DAYS", "30"))
+                app.permanent_session_lifetime = timedelta(days=days)
+                session.permanent = True
+            else:
+                app.permanent_session_lifetime = timedelta(minutes=SUPER_SESSION_TIMEOUT_MINUTES if user["user_type"] == "super user" else SESSION_TIMEOUT_MINUTES)
+                session.permanent = True
+
+            if need_pw_change:
+                session["force_password_change"] = True
+                if pw_reason == "reset":
+                    flash("Ο κωδικός σου έγινε reset. Πρέπει να ορίσεις νέο κωδικό τώρα.", "error")
+                else:
+                    flash("Ο κωδικός σου έχει λήξει (2 μήνες). Πρέπει να ορίσεις νέο κωδικό.", "error")
+                _login_debug("step3_force_pw_change", f"redirect=/settings/profile next={next_url}")
+                return redirect(url_for("settings_profile", next=next_url))
+
+            _login_debug("step3_success", f"redirect={next_url} remember={remember}")
+            log_event("login", target="login", details="Login success (2FA)", success=True)
+            return redirect(next_url)
+
+        _login_debug("step3_fail", "otp_invalid")
+        log_event("login_failed", target="login", details="OTP invalid", success=False)
+        flash("Λάθος κωδικός OTP.", "error")
+
+    return render_template("login_otp.html", page_title="2FA", username=session.get("pending_2fa_username",""))
+
+@app.route("/settings/2fa", methods=["GET", "POST"])
+def settings_2fa():
+    if "user_id" not in session:
+        _login_debug("guard_no_user", f"redirect=/login next={request.path}")
+        return redirect(url_for("login", next=request.path))
+
+    db = get_db()
+    uid = session.get("user_id")
+    user = db.execute("SELECT username, totp_secret, totp_enabled FROM users WHERE id=?", (uid,)).fetchone()
+    secret = user["totp_secret"] if user else None
+    enabled = int(user["totp_enabled"] or 0) if user else 0
+
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "start":
+            secret = pyotp.random_base32()
+            db.execute("UPDATE users SET totp_secret=?, totp_enabled=0 WHERE id=?", (secret, uid))
+            db.commit()
+            enabled = 0
+            log_event("2fa_enabled", target="2fa", details="Secret generated", success=True)
+            flash("Έτοιμο. Σκανάρισε το QR και βάλε OTP για ενεργοποίηση.", "success")
+        elif action == "enable":
+            otp = (request.form.get("otp") or "").strip().replace(" ", "")
+            if not secret:
+                flash("Δεν υπάρχει secret. Πάτα 'Δημιουργία' πρώτα.", "error")
+            else:
+                totp = pyotp.TOTP(secret)
+                if totp.verify(otp, valid_window=1):
+                    db.execute("UPDATE users SET totp_enabled=1 WHERE id=?", (uid,))
+                    db.commit()
+                    enabled = 1
+                    session["totp_enabled"] = 1
+                    session["force_2fa"] = False
+                    log_event("2fa_enabled", target="2fa", details="2FA enabled", success=True)
+                    flash("Το 2FA ενεργοποιήθηκε.", "success")
+                    next_url = _safe_next(request.args.get("next") or url_for("home"))
+                    return redirect(next_url)
+                else:
+                    flash("Λάθος OTP.", "error")
+        elif action == "disable":
+            flash("Το 2FA είναι υποχρεωτικό και δεν μπορεί να απενεργοποιηθεί.", "error")
+
+    provisioning_uri = None
+    qr_b64 = None
+    if secret:
+        issuer = "MPYROS ERP"
+        provisioning_uri = pyotp.TOTP(secret).provisioning_uri(name=session.get("username","super"), issuer_name=issuer)
+        try:
+            img = qrcode.make(provisioning_uri)
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            qr_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            qr_b64 = None
+
+    return render_template("settings_2fa.html", enabled=enabled, secret=secret, provisioning_uri=provisioning_uri, qr_b64=qr_b64, next=request.args.get("next",""))
+
+@app.route("/settings/notifications", methods=["GET", "POST"])
+def settings_notifications():
+    if "user_id" not in session:
+        _login_debug("guard_no_user", f"redirect=/login next={request.path}")
+        return redirect(url_for("login", next=request.path))
+    db = get_db()
+    uid = session.get("user_id")
+    row = db.execute("SELECT notify_critical_email, email FROM users WHERE id=?", (uid,)).fetchone()
+    enabled = int(row["notify_critical_email"] or 0) if row else 0
+    email = row["email"] if row else ""
+
+    if request.method == "POST":
+        enabled = 1 if request.form.get("notify") == "on" else 0
+        db.execute("UPDATE users SET notify_critical_email=? WHERE id=?", (enabled, uid))
+        db.commit()
+        flash("Αποθηκεύτηκε.", "success")
+
+    smtp_ready = bool((os.environ.get("SMTP_HOST") or "").strip())
+    return render_template("settings_notifications.html", enabled=enabled, email=email, smtp_ready=smtp_ready)
+
+@app.route("/settings/preferences", methods=["GET", "POST"])
+def settings_preferences():
+    if "user_id" not in session:
+        _login_debug("guard_no_user", f"redirect=/login next={request.path}")
+        return redirect(url_for("login", next=request.path))
+    db = get_db()
+    uid = session.get("user_id")
+    row = db.execute("SELECT page_size, remember_default FROM users WHERE id=?", (uid,)).fetchone()
+    page_size = int(row["page_size"] or 20) if row else 20
+    remember_default = int(row["remember_default"] or 0) if row else 0
+
+    if request.method == "POST":
+        ps = int(request.form.get("page_size") or 20)
+        if ps not in (10, 20, 50, 100):
+            ps = 20
+        remember_default = 1 if request.form.get("remember_default") == "on" else 0
+        db.execute("UPDATE users SET page_size=?, remember_default=? WHERE id=?", (ps, remember_default, uid))
+        db.commit()
+        page_size = ps
+        flash("Αποθηκεύτηκε.", "success")
+
+    return render_template("settings_preferences.html", page_size=page_size, remember_default=remember_default)
+
+@app.route("/settings/sessions", methods=["GET"])
+def settings_sessions():
+    if "user_id" not in session:
+        _login_debug("guard_no_user", f"redirect=/login next={request.path}")
+        return redirect(url_for("login", next=request.path))
+    normal = SESSION_TIMEOUT_MINUTES
+    super_t = SUPER_SESSION_TIMEOUT_MINUTES
+    remember_days = int(os.environ.get("REMEMBER_DAYS", "30"))
+    return render_template("settings_sessions.html", normal=normal, super_t=super_t, remember_days=remember_days)
+
+# --- v21: Reset Database (super users only) ---
+@app.route("/security/reset", methods=["GET", "POST"])
+def security_reset_db():
+    # Extra safety: even though /security is already blocked by can_access(),
+    # we double-check here.
+    if not is_super():
+        flash("Δεν έχεις δικαίωμα πρόσβασης.", "error")
+        return redirect(url_for("home"))
+
+    if request.method == "POST":
+        confirm = (request.form.get("confirm") or "").strip().upper()
+        if confirm == "RESET":
+            db_path = os.environ.get("DB_PATH", "/data/app.db")
+            if os.path.exists(db_path):
+                os.remove(db_path)
+            init_db()
+            # Do NOT clear the whole session here; keep cookie/session continuity
+            log_event("reset_db", target="db", details="Database reset", success=True)
+            flash("Η βάση έγινε reset. Κάνε ξανά login.", "success")
+            return redirect(url_for("login"))
+        else:
+            flash("Πληκτρολόγησε RESET για επιβεβαίωση.", "error")
+    return render_template("security_reset_db.html", active="security")
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% set title = "Users - BIROS ERP" %}
+{% set page_title = "Users" %}
+{% set breadcrumb = "Μενού / Security / Users" %}
+
+{% block content %}
+  <div class="card">
+    <h3>Μενού Users</h3>
+    <p>Διάλεξε ενέργεια:</p>
+    <div class="actions">
+      <a class="btn" href="/security/users/add">1. Προσθήκη</a>
+      <a class="btn secondary" href="/security/users/delete">2. Αφαίρεση</a>
+      <a class="btn secondary" href="/security/users/edit">3. Επεξεργασία</a>
+      <a class="btn secondary" href="/security">Επιστροφή</a>
+    </div>
+  </div>
+{% endblock %}
